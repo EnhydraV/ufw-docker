@@ -20,6 +20,7 @@ after6_rules="/etc/ufw/after6.rules"
 bin_location="/usr/local/bin/ufw-docker"
 man_location="/usr/local/man/man8/ufw-docker.8"
 ufw_docker_service_file="/etc/systemd/system/ufw-docker.service"
+ufw_docker_lock_file="${UFW_DOCKER_LOCK_FILE:-/run/ufw-docker.lock}"
 
 # UFW-DOCKER GLOBAL VARIABLES END #
 
@@ -153,11 +154,13 @@ function ufw-docker--allow-from() {
     docker inspect "$INSTANCE_NAME" &>/dev/null ||
         die "Docker instance \"$INSTANCE_NAME\" doesn't exist."
 
-    mapfile -t INSTANCE_IP_ADDRESSES < <(docker inspect --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{end}}' "$INSTANCE_NAME" 2>/dev/null | remove_blank_lines)
+    # Une ligne "reseau adresse" par reseau qui a une IPv4 : reseau et adresse viennent de la
+    # meme ligne. Deux listes separees se decalaient des qu'un reseau n'avait pas d'IPv4.
+    local NETWORK_ADDRESSES PORT_PROTO_LIST item INSTANCE_NETWORK IP
+    mapfile -t NETWORK_ADDRESSES < <(docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{if $net.IPAddress|len}}{{$name}} {{$net.IPAddress}}{{"\n"}}{{end}}{{end}}' "$INSTANCE_NAME" 2>/dev/null | remove_blank_lines)
 
-    [[ -z "${INSTANCE_IP_ADDRESSES:-}" ]] && die "Could not find a running instance \"$INSTANCE_NAME\"."
+    [[ -z "${NETWORK_ADDRESSES:-}" ]] && die "Could not find a running instance \"$INSTANCE_NAME\"."
 
-    mapfile -t INSTANCE_NETWORK_NAMES < <(docker inspect --format='{{range $k, $v := .NetworkSettings.Networks}}{{printf "%s\n" $k}}{{end}}' "$INSTANCE_NAME" 2>/dev/null | remove_blank_lines)
     mapfile -t PORT_PROTO_LIST < <(docker inspect --format='{{range $p, $conf := .NetworkSettings.Ports}}{{with $conf}}{{$p}}{{"\n"}}{{end}}{{end}}' "$INSTANCE_NAME" | remove_blank_lines)
 
     if [[ -z "${PORT_PROTO_LIST:-}" ]]; then
@@ -165,25 +168,26 @@ function ufw-docker--allow-from() {
         return 1
     fi
 
-    RETVAL=1
+    local count=0 failed=0
     for PORT_PROTO in "${PORT_PROTO_LIST[@]}"; do
         if [[ -z "$INSTANCE_PORT" || "$PORT_PROTO" = "${INSTANCE_PORT}/${PROTO}" ]]; then
-            ITER=0
-            for IP in "${INSTANCE_IP_ADDRESSES[@]}"; do
-                INSTANCE_NETWORK="${INSTANCE_NETWORK_NAMES[$ITER]}"
-                ITER=$((ITER+1))
+            for item in "${NETWORK_ADDRESSES[@]}"; do
+                INSTANCE_NETWORK="${item% *}"
+                IP="${item#* }"
                 if [[ -n "$NETWORK" ]] && [[ "$NETWORK" != "$INSTANCE_NETWORK" ]]; then
                     continue
                 fi
-                ufw-docker--add-from-rule "$INSTANCE_NAME" "$IP" "$FROM" "${PORT_PROTO%/*}" "${PORT_PROTO#*/}" "${INSTANCE_NETWORK}"
-                RETVAL="$?"
+                (( ++count ))
+                ufw-docker--add-from-rule "$INSTANCE_NAME" "$IP" "$FROM" "${PORT_PROTO%/*}" "${PORT_PROTO#*/}" "${INSTANCE_NETWORK}" ||
+                    (( ++failed ))
             done
         fi
     done
-    if [[ "$RETVAL" -ne 0 ]]; then
+    if [[ "$count" -eq 0 || "$failed" -gt 0 ]]; then
         err "Fail to add rule(s), cannot find the published port ${INSTANCE_PORT}/${PROTO} of instance \"${INSTANCE_NAME}\" or cannot update outdated rule(s)."
+        return 1
     fi
-    return "$RETVAL"
+    return 0
 }
 
 function ufw-docker--add-service-rule() {
@@ -642,44 +646,77 @@ function ufw-docker--check-install_ipv6() {
     diff -u --color=auto "$after6_rules" "$after6_rules_tmp"
 }
 
-function ufw-docker--reload() {
-    local ufw_output
-    ufw_output="$(ufw-docker--list || true)"
+# Commentaire d'une regle posee par ufw-docker, sans le "# allow " de tete :
+#   NOM[/v6] [from SOURCE] [PORT/PROTO] [RESEAU]
+# Affiche "nom|source|port|proto|reseau", ou rien si le commentaire n'est pas d'ufw-docker.
+function ufw-docker--parse-rule-comment() {
+    local comment="$1"
+    local name_re='[-_.[:alnum:]]+'
+    local re="^(${name_re})(/v6)?( from ([^[:space:]]+))?( ([0-9]+)/(tcp|udp))?( (${name_re}))?\$"
+    [[ "$comment" =~ $re ]] || return 1
+    printf '%s|%s|%s|%s|%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[6]}" "${BASH_REMATCH[7]}" "${BASH_REMATCH[9]}"
+}
 
-    [[ -z "$ufw_output" ]] && return 0
+# Repose une regle sur l'adresse COURANTE du container nomme dans son commentaire.
+# Container disparu : la regle est supprimee. Container arrete : la regle est gardee telle
+# quelle, une regle allow-from etant le seul endroit ou sa liste de sources est ecrite ;
+# elle sera reposee au demarrage du container (commande watch) ou au prochain reload.
+function ufw-docker--reload-rule() {
+    local name="$1" from="$2" port="$3" proto="$4" network="$5"
+    local desc="${name}${from:+ from ${from}}${port:+ ${port}/${proto}}${network:+ ${network}}"
 
-    local comments
-    comments=$(sed -n 's/.*# allow //p' <<< "$ufw_output")
-
-    declare -A commands_map
-
-    while read -r line; do
-        [[ -z "$line" ]] && continue
-
-        read -r -a tokens <<< "$line"
-
-        local instance_name="${tokens[0]%/v6}"
-        local port=""
-        local proto=""
-        local network=""
-
-        for ((i=1; i<${#tokens[@]}; i++)); do
-            local token="${tokens[i]}"
-            if [[ "$token" =~ ^[0-9]+/(tcp|udp)$ ]]; then
-                port="${token%/*}"
-                proto="${token#*/}"
-            else
-                network="$token"
-            fi
-        done
-
-        local key="${instance_name}|${port}|${proto}|${network}"
-        echo "Reloading rule for $instance_name ${port}/${proto} $network" >&2
-        if ! (ufw-docker--allow "$instance_name" "$port" "$proto" "$network"); then
-            echo "Delete unexisting rule for $instance_name ${port}/${proto} $network" >&2
-            ufw-docker--delete "$instance_name" "$port" "$proto" "$network"
+    if ! docker inspect --type container "$name" &>/dev/null; then
+        err "Delete rule of missing container: $desc"
+        if [[ -n "$from" ]]; then
+            ufw-docker--delete-from "$name" "$from" "$port" "$proto" "$network"
+        else
+            ufw-docker--delete "$name" "$port" "$proto" "$network"
         fi
+        return 0
+    fi
+
+    if [[ "$(docker inspect --type container --format '{{.State.Running}}' "$name" 2>/dev/null)" != "true" ]]; then
+        err "Keep rule of stopped container: $desc"
+        return 0
+    fi
+
+    err "Reloading rule: $desc"
+    # Sous-shell : die() ne doit pas interrompre le passage sur les autres regles
+    if [[ -n "$from" ]]; then
+        (ufw-docker--allow-from "$name" "$from" "$port" "${proto:-$DEFAULT_PROTO}" "$network")
+    else
+        (ufw-docker--allow "$name" "$port" "$proto" "$network")
+    fi
+}
+
+function ufw-docker--reload() {
+    local only_instance="${1:-}"
+    local ufw_output
+    ufw_output="$(ufw status numbered)"
+
+    # Regles de routage seulement (ALLOW FWD) : ufw-docker n'en pose pas d'autres, et une regle
+    # d'entree commentee "allow ..." par un administrateur ne doit pas passer pour la sienne
+    local comments
+    comments="$(sed -n '/ALLOW FWD/s/.*# allow //p' <<< "$ufw_output")"
+    [[ -z "$comments" ]] && return 0
+
+    # Les regles IPv4 et IPv6 d'un meme container partagent un commentaire au "/v6" pres :
+    # une seule reprise suffit, ufw-docker--allow repose les deux familles.
+    declare -A seen
+    local line parsed name from port proto network retval=0
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        parsed="$(ufw-docker--parse-rule-comment "$line")" || continue
+        IFS='|' read -r name from port proto network <<< "$parsed"
+        [[ -n "$only_instance" && "$name" != "$only_instance" ]] && continue
+        [[ -n "${seen[$parsed]:-}" ]] && continue
+        seen[$parsed]=1
+        ufw-docker--reload-rule "$name" "$from" "$port" "$proto" "$network" || retval=1
     done <<< "$comments"
+
+    # Le passage sur un seul container ne concerne pas l'agent du mode Swarm
+    [[ -n "$only_instance" ]] && return "$retval"
+
     local max_retries=10
     echo "Waiting for ufw-docker agent to be recreated..." >&2
     until docker ps --filter "name=$ufw_docker_agent" -q | xargs --no-run-if-empty -- docker rm -f; do
@@ -690,6 +727,36 @@ function ufw-docker--reload() {
         echo "Waiting for ufw-docker agent to be recreated..." >&2
         sleep 3
     done
+    return "$retval"
+}
+
+# Serialise les commandes qui modifient les regles (allow, delete, reload...) : deux passages
+# simultanes (service watch, script de pare-feu, mise a jour d'une stack) se disputaient ufw et
+# laissaient des regles a moitie posees. Le verrou tombe avec le processus (ou le sous-shell).
+function ufw-docker--lock() {
+    [[ -n "${ufw_docker_lock_held:-}" ]] && return 0
+    exec {ufw_docker_lock_fd}>>"$ufw_docker_lock_file" ||
+        die "Cannot open lock file $ufw_docker_lock_file"
+    flock -w "${UFW_DOCKER_LOCK_TIMEOUT:-600}" "$ufw_docker_lock_fd" ||
+        die "Timeout while waiting for $ufw_docker_lock_file (another ufw-docker is running)"
+    ufw_docker_lock_held=1
+}
+
+# Suit les containers : un reload complet au lancement, puis un reload du container a chaque
+# demarrage (boot, redemarrage, recreation par compose), qui repose ses regles sur sa nouvelle
+# adresse. Se termine en erreur quand le flux docker events s'arrete (redemarrage de docker) :
+# systemd relance le service, qui refait alors un reload complet.
+function ufw-docker--watch() {
+    (ufw-docker--lock && ufw-docker--reload) || err "Initial reload failed."
+
+    local name
+    while IFS= read -r name; do
+        [[ -z "$name" ]] && continue
+        err "Container started: $name"
+        (ufw-docker--lock && ufw-docker--reload "$name") || err "Reload failed for $name"
+    done < <(docker events --filter type=container --filter event=start --format '{{.Actor.Attributes.name}}')
+
+    die "The docker events stream has ended."
 }
 
 function ufw-docker--install() {
@@ -763,15 +830,16 @@ function ufw-docker--install-service() {
         err "--"
         tee "$ufw_docker_service_file" <<EOF
 [Unit]
-Description=UFW Docker Firewall Rules
-After=docker.service
+Description=UFW Docker Firewall Rules (follow container addresses)
+After=docker.service ufw.service
 Requires=docker.service
 PartOf=docker.service
 
 [Service]
-Type=oneshot
-ExecStart=${ufw_docker_bin} reload
-RemainAfterExit=yes
+Type=simple
+ExecStart=${ufw_docker_bin} watch
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -781,7 +849,10 @@ EOF
         err "Service file created at $ufw_docker_service_file"
         systemctl daemon-reload
         err "Service daemon reloaded."
-        systemctl enable --now ufw-docker
+        # restart et non enable --now : une ancienne unite oneshot deja active ne serait pas
+        # relancee, et le service ne suivrait jamais les containers
+        systemctl enable ufw-docker
+        systemctl restart ufw-docker
         err "Service enabled and started."
         err "Service installed successfully."
     else
@@ -872,7 +943,10 @@ function ufw-docker--help() {
 	  ufw-docker <install|check> [--docker-subnets [SUBNET0 SUBNET1 ...]] [--system]
 	  ufw-docker install-service [--force]
 
-	  ufw-docker <status|install|install-service|uninstall|check|reload|man[page]|help>
+	  ufw-docker reload [docker-instance-name]
+	  ufw-docker watch
+
+	  ufw-docker <status|install|install-service|uninstall|check|reload|watch|man[page]|help>
 
 	Examples:
 	  ufw-docker help
@@ -909,7 +983,9 @@ function ufw-docker--help() {
 
 	  ufw-docker service delete allow httpd
 
-	  ufw-docker reload                       # Reload all firewall rules
+	  ufw-docker reload                       # Move all rules (allow and allow-from) to the current container addresses
+	  ufw-docker reload httpd                 # Same, for the rules of one container only
+	  ufw-docker watch                        # Reload, then reload each container when it starts (run by the service)
 	EOF
 }
 
@@ -959,7 +1035,7 @@ function man-page() {
 
 	.TP
 	.B install-service \fR[--force]
-	Install the ufw-docker service. Use --force to overwrite the existing service file.
+	Install and (re)start the ufw-docker service, which runs \fBwatch\fR. Use --force to overwrite the existing service file.
 
 	.TP
 	.B uninstall
@@ -970,8 +1046,14 @@ function man-page() {
 	Same as \fBinstall\fR, but shows the changes instead of appling them.
 
 	.TP
-	.B reload
-	Reloads all firewall rules. This is useful when container IPs change after a restart.
+	.B reload \fR[\fIcontainer\fR]
+	Moves the \fBallow\fR and \fBallow-from\fR rules to the current address of the container named in their comment. Docker gives containers new addresses when they restart or are recreated. Rules of a container that no longer exists are deleted; rules of a stopped container are kept until it starts again. With a container name, only its rules are processed.
+
+	.TP
+	.B watch
+	Runs \fBreload\fR, then reloads the rules of each container when it starts. Exits when the docker events stream ends; the service installed by \fBinstall-service\fR restarts it.
+
+	Commands that change rules wait for each other through the lock file '$ufw_docker_lock_file'.
 
 	.TP
 	.B help
@@ -1243,9 +1325,13 @@ case "$ufw_action" in
         INSTANCE_PORT="${INSTANCE_PORT%/*}"
         ;;&
     delete|list)
+        if [[ "$ufw_action" = delete ]]; then
+            ufw-docker--lock
+        fi
         "ufw-docker--$ufw_action" "$INSTANCE_NAME" "$INSTANCE_PORT" "$PROTO" "$NETWORK"
         ;;
     allow)
+        ufw-docker--lock
         "ufw-docker--$ufw_action" "$INSTANCE_NAME" "$INSTANCE_PORT" "$PROTO" "$NETWORK"
         ;;
     delete-from)
@@ -1281,6 +1367,9 @@ case "$ufw_action" in
 
         INSTANCE_PORT="${INSTANCE_PORT%/*}"
 
+        if [[ "$ufw_action" != list-from ]]; then
+            ufw-docker--lock
+        fi
         "ufw-docker--$ufw_action" "$INSTANCE_NAME" "$FROM" "$INSTANCE_PORT" "$PROTO" "$NETWORK"
         ;;
     service|raw-command|add-service-rule|install-service)
@@ -1299,7 +1388,12 @@ case "$ufw_action" in
         ufw-docker--uninstall "$@"
         ;;
     reload)
-        ufw-docker--reload
+        shift || true
+        ufw-docker--lock
+        ufw-docker--reload "${1:-}"
+        ;;
+    watch)
+        ufw-docker--watch
         ;;
     status)
         ufw-docker--"$ufw_action"

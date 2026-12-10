@@ -227,6 +227,7 @@ test-allow-command-for-instance() {
     ufw-docker allow httpd
 }
 test-allow-command-for-instance-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name "" "" ""
 }
 
@@ -236,6 +237,7 @@ test-allow-command-for-instance-with-port() {
     ufw-docker allow httpd 80
 }
 test-allow-command-for-instance-with-port-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name 80 tcp ""
 }
 
@@ -245,6 +247,7 @@ test-allow-command-for-instance-with-port-and-tcp-protocol() {
     ufw-docker allow httpd 80/tcp
 }
 test-allow-command-for-instance-with-port-and-tcp-protocol-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name 80 tcp ""
 }
 
@@ -254,6 +257,7 @@ test-allow-command-for-instance-with-port-and-udp-protocol() {
     ufw-docker allow httpd 80/udp
 }
 test-allow-command-for-instance-with-port-and-udp-protocol-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name 80 udp ""
 }
 
@@ -271,6 +275,7 @@ test-delete-allow-command-for-instance() {
     ufw-docker delete allow httpd
 }
 test-delete-allow-command-for-instance-assert() {
+    ufw-docker--lock
     ufw-docker--delete httpd-container-name "" "" ""
 }
 
@@ -963,22 +968,24 @@ test-install-service() {
 test-install-service-assert() {
     @assert-capture tee /etc/systemd/system/ufw-docker.service <<\EOF
 [Unit]
-Description=UFW Docker Firewall Rules
-After=docker.service
+Description=UFW Docker Firewall Rules (follow container addresses)
+After=docker.service ufw.service
 Requires=docker.service
 PartOf=docker.service
 
 [Service]
-Type=oneshot
-ExecStart=/usr/local/bin/ufw-docker reload
-RemainAfterExit=yes
+Type=simple
+ExecStart=/usr/local/bin/ufw-docker watch
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 EOF
     chmod 644 /etc/systemd/system/ufw-docker.service
     systemctl daemon-reload
-    systemctl enable --now ufw-docker
+    systemctl enable ufw-docker
+    systemctl restart ufw-docker
 }
 
 test-install-service-missing-systemctl() {
@@ -1238,49 +1245,65 @@ test-reload-subcommand() {
     ufw-docker reload
 }
 test-reload-subcommand-assert() {
-    ufw-docker--reload
+    ufw-docker--lock
+    ufw-docker--reload ""
+}
+
+test-reload-subcommand-for-instance() {
+    ufw-docker reload portainer
+}
+test-reload-subcommand-for-instance-assert() {
+    ufw-docker--lock
+    ufw-docker--reload portainer
+}
+
+test-watch-subcommand() {
+    ufw-docker watch
+}
+test-watch-subcommand-assert() {
+    ufw-docker--watch
 }
 
 mock-reload-rules() {
-    @allow-real sed -n 's/.*# allow //p'
-    @mock ufw-docker--list === @stdout \
-        "[ 3] 172.18.0.2 29090/tcp       ALLOW FWD   Anywhere                   # allow yykjc6r8plexe1oua1iwc1gm8 29090/tcp" \
-        "[ 4] 172.18.0.2 40080/tcp       ALLOW FWD   Anywhere                   # allow i9he13jtd78butwzldzbdxz6f 40080/tcp" \
-        "[ 5] 172.18.0.2 48080/tcp       ALLOW FWD   Anywhere                   # allow i9he13jtd78butwzldzbdxz6f 48080/tcp" \
-        "[ 6] 172.18.0.2 8080/tcp        ALLOW FWD   Anywhere                   # allow b3l5tr2ki1weur4k2pon8qzhv 8080/tcp" \
-        "[ 7] 172.18.0.2 9090/tcp        ALLOW FWD   Anywhere                   # allow 328njm00scpkcwig1nym9ktrt 9090/tcp" \
-        "[ 8] 172.17.0.6 80/tcp          ALLOW FWD   Anywhere                   # allow public_webapp 80/tcp bridge" \
-        "[ 9] 172.17.0.5 30000/udp       ALLOW FWD   Anywhere                   # allow udp_echo_test 30000/udp bridge" \
-        "[10] 172.20.0.2 80/tcp          ALLOW FWD   Anywhere                   # allow public_multinet_app 80/tcp bar_external_network" \
-        "[11] 172.19.0.2 80/tcp          ALLOW FWD   Anywhere                   # allow internal_multinet_app 80/tcp foo_internal_network"
+    @allow-real sed -n '/ALLOW FWD/s/.*# allow //p'
+    @mock ufw status numbered === @echo "Status: active
+
+     To                         Action      From
+     --                         ------      ----
+[ 1] OpenSSH                    ALLOW IN    Anywhere
+[ 2] Anywhere                   ALLOW IN    203.0.113.7                # allow office from 203.0.113.7
+[ 3] 172.17.0.6 80/tcp          ALLOW FWD   Anywhere                   # allow public_webapp 80/tcp bridge
+[ 4] 172.17.0.5 30000/udp       ALLOW FWD   Anywhere                   # allow udp_echo_test 30000/udp bridge
+[ 5] 172.18.0.2 29090/tcp       ALLOW FWD   Anywhere                   # allow yykjc6r8plexe1oua1iwc1gm8 29090/tcp
+[ 6] 172.19.0.2 9443/tcp        ALLOW FWD   198.51.100.4               # allow portainer from 198.51.100.4 9443/tcp portainer_default
+[ 7] 172.19.0.2 9443/tcp        ALLOW FWD   100.64.0.0/10              # allow portainer from 100.64.0.0/10 9443/tcp portainer_default
+[ 8] 172.21.0.4 8080/tcp        ALLOW FWD   Anywhere                   # rule written by hand
+[ 9] fd00:a:b:deaf::6 80/tcp    ALLOW FWD   Anywhere (v6)              # allow public_webapp/v6 80/tcp bridge
+"
 
     @mock docker ps --filter "name=${ufw_docker_agent}" -q === @stdout "1234567890ab"
+
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    load-ufw-docker-function ufw-docker--reload
 }
 test-reload-rules-without-agent() {
     mock-reload-rules
     @mock docker ps --filter "name=${ufw_docker_agent}" -q === @stdout ""
 
-    load-ufw-docker-function ufw-docker--reload
     ufw-docker--reload
 }
 test-reload-rules-without-agent-assert() {
-    ufw-docker--allow yykjc6r8plexe1oua1iwc1gm8 29090 tcp ""
-    ufw-docker--allow i9he13jtd78butwzldzbdxz6f 40080 tcp ""
-    ufw-docker--allow i9he13jtd78butwzldzbdxz6f 48080 tcp ""
-    ufw-docker--allow b3l5tr2ki1weur4k2pon8qzhv 8080 tcp ""
-    ufw-docker--allow 328njm00scpkcwig1nym9ktrt 9090 tcp ""
-    ufw-docker--allow public_webapp 80 tcp bridge
-    ufw-docker--allow udp_echo_test 30000 udp bridge
-    ufw-docker--allow public_multinet_app 80 tcp bar_external_network
-    ufw-docker--allow internal_multinet_app 80 tcp foo_internal_network
+    ufw-docker--reload-rule public_webapp "" 80 tcp bridge
+    ufw-docker--reload-rule udp_echo_test "" 30000 udp bridge
+    ufw-docker--reload-rule yykjc6r8plexe1oua1iwc1gm8 "" 29090 tcp ""
+    ufw-docker--reload-rule portainer 198.51.100.4 9443 tcp portainer_default
+    ufw-docker--reload-rule portainer 100.64.0.0/10 9443 tcp portainer_default
 }
 
 test-reload-rules-but-failed-to-recreate-agent() {
     mock-reload-rules
-    @mock docker ps --filter "name=${ufw_docker_agent}" -q === @stdout "1234567890ab"
     @mockfalse docker rm -f "1234567890ab"
 
-    load-ufw-docker-function ufw-docker--reload
     ufw-docker--reload
 }
 test-reload-rules-but-failed-to-recreate-agent-assert() {
@@ -1292,7 +1315,6 @@ test-reload-rules-but-failed-to-recreate-agent-assert() {
 test-reload-rules() {
     mock-reload-rules
 
-    load-ufw-docker-function ufw-docker--reload
     ufw-docker--reload
 }
 test-reload-rules-assert() {
@@ -1301,29 +1323,224 @@ test-reload-rules-assert() {
     docker rm -f "1234567890ab"
 }
 
-test-reload-unexisting-rules() {
+test-reload-rules-of-one-container() {
     mock-reload-rules
-    @mockfalse ufw-docker--allow i9he13jtd78butwzldzbdxz6f 40080 tcp ""
-    @mockfalse ufw-docker--allow i9he13jtd78butwzldzbdxz6f 48080 tcp ""
-    @mockfalse ufw-docker--allow b3l5tr2ki1weur4k2pon8qzhv 8080 tcp ""
+
+    ufw-docker--reload portainer
+}
+test-reload-rules-of-one-container-assert() {
+    ufw-docker--reload-rule portainer 198.51.100.4 9443 tcp portainer_default
+    ufw-docker--reload-rule portainer 100.64.0.0/10 9443 tcp portainer_default
+}
+
+test-reload-rules-reports-a-failed-rule() {
+    mock-reload-rules
+    @mock docker ps --filter "name=${ufw_docker_agent}" -q === @stdout ""
+    @mockfalse ufw-docker--reload-rule udp_echo_test "" 30000 udp bridge
+
+    ufw-docker--reload
+}
+test-reload-rules-reports-a-failed-rule-assert() {
+    ufw-docker--reload-rule public_webapp "" 80 tcp bridge
+    ufw-docker--reload-rule yykjc6r8plexe1oua1iwc1gm8 "" 29090 tcp ""
+    ufw-docker--reload-rule portainer 198.51.100.4 9443 tcp portainer_default
+    ufw-docker--reload-rule portainer 100.64.0.0/10 9443 tcp portainer_default
+    @fail
+}
+
+test-reload-rules-without-any-rule() {
+    @allow-real sed -n '/ALLOW FWD/s/.*# allow //p'
+    @mock ufw status numbered === @echo "Status: active"
 
     load-ufw-docker-function ufw-docker--reload
     ufw-docker--reload
 }
-test-reload-unexisting-rules-assert() {
-    ufw-docker--allow yykjc6r8plexe1oua1iwc1gm8 29090 tcp ""
+test-reload-rules-without-any-rule-assert() {
+    @do-nothing
+}
 
-    ufw-docker--delete i9he13jtd78butwzldzbdxz6f 40080 tcp ""
-    ufw-docker--delete i9he13jtd78butwzldzbdxz6f 48080 tcp ""
-    ufw-docker--delete b3l5tr2ki1weur4k2pon8qzhv 8080 tcp ""
+test-parse-rule-comment-of-allow-rule() {
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    ufw-docker--parse-rule-comment "public_webapp 80/tcp bridge"
+}
+test-parse-rule-comment-of-allow-rule-assert() {
+    @stdout "public_webapp||80|tcp|bridge"
+}
 
-    ufw-docker--allow 328njm00scpkcwig1nym9ktrt 9090 tcp ""
+test-parse-rule-comment-of-ipv6-rule() {
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    ufw-docker--parse-rule-comment "public_webapp/v6 53/udp"
+}
+test-parse-rule-comment-of-ipv6-rule-assert() {
+    @stdout "public_webapp||53|udp|"
+}
+
+test-parse-rule-comment-of-allow-from-rule() {
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    ufw-docker--parse-rule-comment "portainer from 100.64.0.0/10 9443/tcp portainer_default"
+}
+test-parse-rule-comment-of-allow-from-rule-assert() {
+    @stdout "portainer|100.64.0.0/10|9443|tcp|portainer_default"
+}
+
+test-parse-rule-comment-of-rule-without-port() {
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    ufw-docker--parse-rule-comment "webapp from 198.51.100.4"
+}
+test-parse-rule-comment-of-rule-without-port-assert() {
+    @stdout "webapp|198.51.100.4|||"
+}
+
+test-parse-rule-comment-rejects-foreign-comment() {
+    load-ufw-docker-function ufw-docker--parse-rule-comment
+    ufw-docker--parse-rule-comment "ssh for the office"
+}
+test-parse-rule-comment-rejects-foreign-comment-assert() {
+    @fail
+}
+
+test-reload-rule-deletes-rule-of-missing-container() {
+    @mockfalse docker inspect --type container gone
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule gone "" 80 tcp bridge
+}
+test-reload-rule-deletes-rule-of-missing-container-assert() {
+    ufw-docker--delete gone 80 tcp bridge
+}
+
+test-reload-rule-deletes-from-rule-of-missing-container() {
+    @mockfalse docker inspect --type container gone
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule gone 198.51.100.4 9443 tcp gone_default
+}
+test-reload-rule-deletes-from-rule-of-missing-container-assert() {
+    ufw-docker--delete-from gone 198.51.100.4 9443 tcp gone_default
+}
+
+test-reload-rule-keeps-rule-of-stopped-container() {
+    @mocktrue docker inspect --type container portainer
+    @mock docker inspect --type container --format '{{.State.Running}}' portainer === @stdout false
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule portainer 198.51.100.4 9443 tcp portainer_default
+}
+test-reload-rule-keeps-rule-of-stopped-container-assert() {
+    @do-nothing
+}
+
+test-reload-rule-moves-allow-rule-of-running-container() {
+    @mocktrue docker inspect --type container public_webapp
+    @mock docker inspect --type container --format '{{.State.Running}}' public_webapp === @stdout true
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule public_webapp "" 80 tcp bridge
+}
+test-reload-rule-moves-allow-rule-of-running-container-assert() {
     ufw-docker--allow public_webapp 80 tcp bridge
-    ufw-docker--allow udp_echo_test 30000 udp bridge
-    ufw-docker--allow public_multinet_app 80 tcp bar_external_network
-    ufw-docker--allow internal_multinet_app 80 tcp foo_internal_network
+}
 
-    docker rm -f "1234567890ab"
+test-reload-rule-moves-allow-from-rule-of-running-container() {
+    @mocktrue docker inspect --type container portainer
+    @mock docker inspect --type container --format '{{.State.Running}}' portainer === @stdout true
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule portainer 198.51.100.4 9443 tcp portainer_default
+}
+test-reload-rule-moves-allow-from-rule-of-running-container-assert() {
+    ufw-docker--allow-from portainer 198.51.100.4 9443 tcp portainer_default
+}
+
+test-reload-rule-moves-allow-from-rule-without-port() {
+    @mocktrue docker inspect --type container webapp
+    @mock docker inspect --type container --format '{{.State.Running}}' webapp === @stdout true
+
+    load-ufw-docker-function ufw-docker--reload-rule
+    ufw-docker--reload-rule webapp 198.51.100.4 "" "" ""
+}
+test-reload-rule-moves-allow-from-rule-without-port-assert() {
+    ufw-docker--allow-from webapp 198.51.100.4 "" tcp ""
+}
+
+test-watch-reloads-each-started-container() {
+    @mock docker events --filter type=container --filter event=start --format '{{.Actor.Attributes.name}}' === @stdout portainer "" nginxproxy
+
+    load-ufw-docker-function ufw-docker--watch
+    ufw-docker--watch
+}
+test-watch-reloads-each-started-container-assert() {
+    ufw-docker--lock
+    ufw-docker--reload
+    ufw-docker--lock
+    ufw-docker--reload portainer
+    ufw-docker--lock
+    ufw-docker--reload nginxproxy
+    die "The docker events stream has ended."
+}
+
+setup-ufw-docker--allow-from() {
+    @mocktrue docker inspect web
+    @mock docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{if $net.IPAddress|len}}{{$name}} {{$net.IPAddress}}{{"\n"}}{{end}}{{end}}' web === @stdout "back 172.21.0.9" "front 172.20.0.5"
+    @mock docker inspect --format='{{range $p, $conf := .NetworkSettings.Ports}}{{with $conf}}{{$p}}{{"\n"}}{{end}}{{end}}' web === @stdout "443/tcp"
+
+    load-ufw-docker-function ufw-docker--allow-from
+}
+
+test-allow-from-internal-pairs-each-network-with-its-address() {
+    setup-ufw-docker--allow-from
+
+    ufw-docker--allow-from web 198.51.100.4 "" tcp ""
+}
+test-allow-from-internal-pairs-each-network-with-its-address-assert() {
+    ufw-docker--add-from-rule web 172.21.0.9 198.51.100.4 443 tcp back
+    ufw-docker--add-from-rule web 172.20.0.5 198.51.100.4 443 tcp front
+}
+
+test-allow-from-internal-on-selected-network() {
+    setup-ufw-docker--allow-from
+
+    ufw-docker--allow-from web 198.51.100.4 443 tcp front
+}
+test-allow-from-internal-on-selected-network-assert() {
+    ufw-docker--add-from-rule web 172.20.0.5 198.51.100.4 443 tcp front
+}
+
+test-allow-from-internal-reports-a-failed-rule() {
+    setup-ufw-docker--allow-from
+    @mockfalse ufw-docker--add-from-rule web 172.21.0.9 198.51.100.4 443 tcp back
+
+    ufw-docker--allow-from web 198.51.100.4 "" tcp ""
+}
+test-allow-from-internal-reports-a-failed-rule-assert() {
+    ufw-docker--add-from-rule web 172.20.0.5 198.51.100.4 443 tcp front
+    @fail
+}
+
+test-allow-from-internal-fails-without-matching-port() {
+    setup-ufw-docker--allow-from
+
+    ufw-docker--allow-from web 198.51.100.4 80 tcp ""
+}
+test-allow-from-internal-fails-without-matching-port-assert() {
+    @fail
+}
+
+test-allow-from-command-takes-the-lock() {
+    @mock ufw-docker--instance-name portainer === @stdout portainer
+    ufw-docker allow-from portainer 198.51.100.4 9443
+}
+test-allow-from-command-takes-the-lock-assert() {
+    ufw-docker--lock
+    ufw-docker--allow-from portainer 198.51.100.4 9443 tcp ""
+}
+
+test-list-from-command-does-not-take-the-lock() {
+    @mock ufw-docker--instance-name portainer === @stdout portainer
+    ufw-docker list-from portainer 198.51.100.4
+}
+test-list-from-command-does-not-take-the-lock-assert() {
+    ufw-docker--list-from portainer 198.51.100.4 "" tcp ""
 }
 
 test-manpage-command() {
@@ -1339,6 +1556,7 @@ test-allow-command-for-instance-with-port-proto-and-network() {
     ufw-docker allow httpd 80/tcp default
 }
 test-allow-command-for-instance-with-port-proto-and-network-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name 80 tcp default
 }
 
@@ -1347,6 +1565,7 @@ test-delete-allow-command-for-instance-with-port() {
     ufw-docker delete allow httpd 80/tcp
 }
 test-delete-allow-command-for-instance-with-port-assert() {
+    ufw-docker--lock
     ufw-docker--delete httpd-container-name 80 tcp ""
 }
 
@@ -1355,6 +1574,7 @@ test-delete-allow-command-for-instance-with-port-and-network() {
     ufw-docker delete allow httpd 80/tcp mynet
 }
 test-delete-allow-command-for-instance-with-port-and-network-assert() {
+    ufw-docker--lock
     ufw-docker--delete httpd-container-name 80 tcp mynet
 }
 
@@ -1363,6 +1583,7 @@ test-delete-allow-command-for-instance-with-port-only() {
     ufw-docker delete allow httpd 80
 }
 test-delete-allow-command-for-instance-with-port-only-assert() {
+    ufw-docker--lock
     ufw-docker--delete httpd-container-name 80 tcp ""
 }
 
@@ -1371,6 +1592,7 @@ test-delete-allow-command-for-instance-with-port-only-and-network() {
     ufw-docker delete allow httpd 80 mynet
 }
 test-delete-allow-command-for-instance-with-port-only-and-network-assert() {
+    ufw-docker--lock
     ufw-docker--delete httpd-container-name 80 tcp mynet
 }
 
@@ -1379,6 +1601,7 @@ test-allow-command-for-instance-with-port-only-and-network() {
     ufw-docker allow httpd 80 mynet
 }
 test-allow-command-for-instance-with-port-only-and-network-assert() {
+    ufw-docker--lock
     ufw-docker--allow httpd-container-name 80 tcp mynet
 }
 
