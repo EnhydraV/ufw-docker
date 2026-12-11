@@ -499,6 +499,7 @@ test-add-rule-for-non-existing-rule() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
     ufw-docker--add-rule webapp 172.18.0.4 5000 tcp
 }
 test-add-rule-for-non-existing-rule-assert() {
@@ -510,6 +511,7 @@ test-add-rule-for-non-existing-rule-with-network() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
     ufw-docker--add-rule webapp 172.18.0.4 5000 tcp default
 }
 test-add-rule-for-non-existing-rule-with-network-assert() {
@@ -524,6 +526,7 @@ test-add-rule-modifies-existing-rule() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
     ufw-docker--add-rule webapp 172.18.0.4 5000 tcp default
 }
 test-add-rule-modifies-existing-rule-assert() {
@@ -540,6 +543,7 @@ test-ipv6-add-rule-modifies-existing-rule() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
     ufw-docker--add-rule webapp/v6 fd00:cf::42 5000 tcp default
 }
 test-ipv6-add-rule-modifies-existing-rule-assert() {
@@ -556,6 +560,7 @@ test-add-rule-skips-existing-rule() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
     ufw-docker--add-rule webapp 172.18.0.4 5000 tcp ""
 }
 test-add-rule-skips-existing-rule-assert() {
@@ -570,6 +575,7 @@ test-add-rule-modifies-existing-rule-without-port() {
     @ignore echo
 
     load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
 
     ufw-docker--add-rule webapp 172.18.0.4 "" tcp ""
 }
@@ -1483,6 +1489,7 @@ setup-ufw-docker--allow-from() {
     @mocktrue docker inspect web
     @mock docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{if $net.IPAddress|len}}{{$name}} {{$net.IPAddress}}{{"\n"}}{{end}}{{end}}' web === @stdout "back 172.21.0.9" "front 172.20.0.5"
     @mock docker inspect --format='{{range $p, $conf := .NetworkSettings.Ports}}{{with $conf}}{{$p}}{{"\n"}}{{end}}{{end}}' web === @stdout "443/tcp"
+    @mock ufw status === @stdout "Status: active"
 
     load-ufw-docker-function ufw-docker--allow-from
 }
@@ -1524,6 +1531,115 @@ test-allow-from-internal-fails-without-matching-port() {
 }
 test-allow-from-internal-fails-without-matching-port-assert() {
     @fail
+}
+
+test-allow-from-internal-accepts-several-sources() {
+    setup-ufw-docker--allow-from
+
+    ufw-docker--allow-from web 198.51.100.4,203.0.113.0/24 443 tcp front
+}
+test-allow-from-internal-accepts-several-sources-assert() {
+    ufw-docker--add-from-rule web 172.20.0.5 198.51.100.4 443 tcp front
+    ufw-docker--add-from-rule web 172.20.0.5 203.0.113.0/24 443 tcp front
+}
+
+test-allow-from-command-rejects-several-sources-for-list-from() {
+    @mock ufw-docker--instance-name portainer === @stdout portainer
+    @mockfalse die "Only allow-from accepts several sources separated by commas."
+    ufw-docker list-from portainer 198.51.100.4,203.0.113.7
+}
+test-allow-from-command-rejects-several-sources-for-list-from-assert() {
+    @fail
+}
+
+ufw_status_sample="Status: active
+
+To                         Action      From
+--                         ------      ----
+172.19.0.2 9443/tcp        ALLOW FWD   198.51.100.4               # allow portainer from 198.51.100.4 9443/tcp portainer_default
+172.18.0.4 5000/tcp        ALLOW FWD   Anywhere                   # allow webapp 5000/tcp
+172.18.0.4                 ALLOW FWD   Anywhere                   # allow bare"
+
+test-rule-present-finds-same-destination-and-comment() {
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--rule-present "172.19.0.2 9443/tcp" "allow portainer from 198.51.100.4 9443/tcp portainer_default"
+}
+test-rule-present-finds-same-destination-and-comment-assert() {
+    @do-nothing
+}
+
+test-rule-present-finds-rule-without-port() {
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--rule-present "172.18.0.4" "allow bare"
+}
+test-rule-present-finds-rule-without-port-assert() {
+    @do-nothing
+}
+
+test-rule-present-rejects-moved-container() {
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--rule-present "172.19.0.9 9443/tcp" "allow portainer from 198.51.100.4 9443/tcp portainer_default"
+}
+test-rule-present-rejects-moved-container-assert() {
+    @fail
+}
+
+test-rule-present-rejects-longer-comment() {
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--rule-present "172.18.0.4 5000/tcp" "allow webapp"
+}
+test-rule-present-rejects-longer-comment-assert() {
+    @fail
+}
+
+test-rule-present-without-cache() {
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache=""
+    ufw-docker--rule-present "172.18.0.4 5000/tcp" "allow webapp 5000/tcp"
+}
+test-rule-present-without-cache-assert() {
+    @fail
+}
+
+test-add-rule-skips-rule-already-in-status() {
+    @ignore echo
+    load-ufw-docker-function ufw-docker--add-rule
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--add-rule webapp 172.18.0.4 5000 tcp ""
+}
+test-add-rule-skips-rule-already-in-status-assert() {
+    @do-nothing
+}
+
+test-add-from-rule-skips-rule-already-in-status() {
+    @ignore echo
+    load-ufw-docker-function ufw-docker--add-from-rule
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--add-from-rule portainer 172.19.0.2 198.51.100.4 9443 tcp portainer_default
+}
+test-add-from-rule-skips-rule-already-in-status-assert() {
+    @do-nothing
+}
+
+test-add-from-rule-replaces-rule-of-moved-container() {
+    @ignore echo
+    @mocktrue ufw-docker--list-from portainer 198.51.100.4 9443 tcp portainer_default
+    @mock ufw --dry-run route allow proto tcp from 198.51.100.4 to 172.19.0.9 port 9443 comment "allow portainer from 198.51.100.4 9443/tcp portainer_default" === @echo
+    @mockfalse grep "^Skipping"
+    load-ufw-docker-function ufw-docker--add-from-rule
+    load-ufw-docker-function ufw-docker--rule-present
+    ufw_docker_status_cache="$ufw_status_sample"
+    ufw-docker--add-from-rule portainer 172.19.0.9 198.51.100.4 9443 tcp portainer_default
+}
+test-add-from-rule-replaces-rule-of-moved-container-assert() {
+    ufw-docker--delete-from portainer 198.51.100.4 9443 tcp portainer_default
+    ufw route allow proto tcp from 198.51.100.4 to 172.19.0.9 port 9443 comment "allow portainer from 198.51.100.4 9443/tcp portainer_default"
 }
 
 test-allow-from-command-takes-the-lock() {
